@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ôn tập</title>
+  <style>
+    :root{--accent:#2f8f6f;--wrong:#e74c3c;--success:#2ecc71;}
+    body{font-family:Inter, "Segoe UI", Roboto, Arial; background:#f6f8fb; margin:0; padding:24px; color:#1b1b1b}
+    main{max-width:900px;margin:18px auto;background:#fff;border-radius:10px;padding:20px;box-shadow:0 6px 20px rgba(12,35,77,0.06)}
+    #controls{display:flex;gap:12px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+    input[type=file]{padding:6px}
+    #quiz-area{min-height:220px}
+    .question-card{padding:14px;border-radius:8px;border:1px solid #eee;margin-bottom:12px;background:#fff}
+    .qtitle{font-weight:600;margin-bottom:10px}
+    .options{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    .option-btn{padding:10px;border-radius:8px;border:1px solid #ddd;background:#fff;text-align:left;cursor:pointer;font-weight:600}
+    .option-btn:hover{transform:translateY(-2px)}
+    .option-btn.correct{background: #c8f7d8;border-color:#8be59b}
+    .option-btn.wrong{background: #ffd5d5;border-color:#ff9a9a}
+    .msg{position:fixed;top:20px;left:50%;transform:translateX(-50%);padding:10px 18px;border-radius:8px;color:#fff;font-weight:700;z-index:9999;box-shadow:0 8px 30px rgba(12,35,77,0.12)}
+    .msg.success{background:var(--success)}
+    .msg.error{background:var(--wrong)}
+    .flash{position:fixed;inset:0;pointer-events:none;background:rgba(93, 200, 120,0.12);opacity:0;animation:flash 700ms ease forwards;z-index:9998}
+    @keyframes flash{0%{opacity:0}10%{opacity:1}100%{opacity:0}}
+    .heart{position:fixed;font-size:24px;pointer-events:none;animation:fall 5s linear forwards;z-index:9997}
+    @keyframes fall{0%{transform:translateY(-10vh) scale(0.8);opacity:1}90%{opacity:1}100%{transform:translateY(110vh) scale(1.1);opacity:0}}
+    footer{max-width:900px;margin:20px auto;color:#666;font-size:13px}
+    .small-muted{font-size:13px;color:#888}
+    .loading{opacity:0.7}
+    @media (max-width:640px){ .options{grid-template-columns:1fr} #controls{flex-direction:column;align-items:flex-start} }
+  </style>
+</head>
+<body>
+
+  <main>
+    <div id="controls">
+      <label style="display:flex;gap:8px;align-items:center;">
+        <span class="small-muted">Chọn file .docx (đáp án tô đỏ):</span>
+        <input id="fileInput" type="file" accept=".docx" />
+      </label>
+      <button id="reloadBtn" style="padding:8px 12px;border-radius:8px;">Tải lại đề</button>
+      <div id="status" class="small-muted">Chưa có đề.</div>
+    </div>
+
+    <div id="quiz-area">
+      <div id="placeholder" class="small-muted">Chưa có đề. Chọn file .docx (đáp án tô đỏ) để load đề.</div>
+    </div>
+  </main>
+
+  <footer style="display:none"></footer>
+
+  <!-- PizZip để đọc .docx -->
+  <script src="https://cdn.jsdelivr.net/npm/pizzip@3.1.6/dist/pizzip.min.js"></script>
+
+  <script>
+  // UI helpers
+  function showMsg(text, type='success', ms=1500){
+    const el = document.createElement('div');
+    el.className = 'msg ' + (type==='success'?'success':'error');
+    el.textContent = text;
+    document.body.appendChild(el);
+    setTimeout(()=> el.remove(), ms);
+  }
+  function greenFlash(){
+    const f = document.createElement('div'); f.className='flash'; document.body.appendChild(f);
+    setTimeout(()=> f.remove(), 800);
+  }
+  function launchHearts(n=28){
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if(reduce) return;
+    for(let i=0;i<n;i++){
+      const h = document.createElement('div');
+      h.className='heart';
+      h.style.left = Math.random()*100 + '%';
+      h.style.fontSize = (14 + Math.random()*28)+'px';
+      h.textContent = '💗';
+      h.style.animationDelay = (Math.random()*2)+'s';
+      h.style.opacity = 0.95;
+      document.body.appendChild(h);
+      setTimeout(()=> h.remove(), 7000);
+    }
+  }
+
+  // Parse document.xml into paragraphs with runs
+  function parseDocumentXmlToParagraphs(xmlString){
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xmlString, 'application/xml');
+    const nsURI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const paragraphs = [];
+    const pNodes = doc.getElementsByTagNameNS(nsURI, 'p');
+    for(let p of pNodes){
+      let paraText = '';
+      const runs = [];
+      const rNodes = p.getElementsByTagNameNS(nsURI, 'r');
+      for (let r of rNodes){
+        const t = r.getElementsByTagNameNS(nsURI,'t')[0];
+        if(!t) continue;
+        const text = t.textContent || '';
+        let color = null;
+        const rPr = r.getElementsByTagNameNS(nsURI, 'rPr')[0];
+        if(rPr){
+          const colorNode = rPr.getElementsByTagNameNS(nsURI, 'color')[0];
+          if(colorNode){
+            color = colorNode.getAttribute('w:val') || colorNode.getAttribute('val') || null;
+          }
+        }
+        runs.push({text, color});
+        paraText += text;
+      }
+      paragraphs.push({text: paraText.trim(), runs});
+    }
+    return paragraphs;
+  }
+
+  // Improved: extract options A/B/C/D from blockParas
+  function extractOptionsFromBlock(blockParas){
+    const opts = {A: null, B: null, C: null, D: null};
+    // iterate paras: prefer paras that start with A./B./C./D. or contain inline A. B. C. D.
+    for(const para of blockParas){
+      const txt = (para.text || '').trim();
+      if(!txt) continue;
+      // If para contains multiple inline options like "A. ... B. ... C. ... D."
+      const parts = txt.split(/(?=(?:^|\s)[A-D][\.\)])/g).map(s => s.trim()).filter(Boolean);
+      for(const part of parts){
+        const m = part.match(/^\s*([A-D])[\.\)]\s*(.*)$/i);
+        if(m){
+          const L = m[1].toUpperCase();
+          const content = m[2].trim();
+          if(opts[L]) opts[L] += ' ' + content;
+          else opts[L] = content;
+        } else {
+          const m2 = part.match(/^\s*([A-D])\s+(.*)$/i);
+          if(m2){
+            const L = m2[1].toUpperCase();
+            const content = m2[2].trim();
+            if(opts[L]) opts[L] += ' ' + content;
+            else opts[L] = content;
+          }
+        }
+      }
+    }
+    // fallback: if some options still null, try regex on whole block text
+    if(!opts.A || !opts.B || !opts.C || !opts.D){
+      const full = blockParas.map(p=>p.text).join('\n');
+      const getOpt = (letter) => {
+        const re = new RegExp('\\b' + letter + '[\\.\\)]\\s*([\\s\\S]*?)(?=\\n\\s*[A-D][\\.\\)]|\\n*$)', 'i');
+        const m = full.match(re);
+        return m ? m[1].trim().replace(/\n+/g,' ') : null;
+      };
+      opts.A = opts.A || getOpt('A');
+      opts.B = opts.B || getOpt('B');
+      opts.C = opts.C || getOpt('C');
+      opts.D = opts.D || getOpt('D');
+    }
+    for(const k of ['A','B','C','D']) if(!opts[k]) opts[k] = k + '. (không tìm thấy)';
+    return opts;
+  }
+
+  // Build quiz from paragraphs heuristically (improved)
+  function buildQuizFromParagraphs(paragraphs){
+    const blocks = [];
+    const questionIdxs = [];
+    for(let i=0;i<paragraphs.length;i++){
+      if(/^\s*Câu\s*\d+/i.test(paragraphs[i].text)) questionIdxs.push(i);
+    }
+    if(questionIdxs.length === 0){
+      for(let i=0;i<paragraphs.length;i++){
+        if(/\bCâu\s*\d+/i.test(paragraphs[i].text)) { questionIdxs.push(i); break; }
+      }
+    }
+    if(questionIdxs.length === 0){
+      questionIdxs.push(0);
+    }
+    for(let q=0;q<questionIdxs.length;q++){
+      const start = questionIdxs[q];
+      const end = (q+1<questionIdxs.length ? questionIdxs[q+1] : paragraphs.length);
+      const blockParas = paragraphs.slice(start, end);
+      const blockText = blockParas.map(bp=>bp.text).join('\n').trim();
+      const first = blockParas[0].text || '';
+      let qText = first.replace(/^Câu\s*\d+[\.:]?\s*/i, '').trim();
+      if(!qText){
+        const uptoA = blockText.split(/\n\s*A[.\)]\s*/i)[0];
+        qText = uptoA.trim();
+      }
+      const options = extractOptionsFromBlock(blockParas);
+
+      // find red runs inside blockParas
+      const redRuns = [];
+      for(const para of blockParas){
+        for(const r of para.runs){
+          if(r.color && /ff0000/i.test(r.color)){ redRuns.push(r.text); }
+        }
+      }
+      // determine answer by matching redRuns to options
+      let foundAnswer = null;
+      const checkOptionByRun = (optText) => {
+        if(!optText) return false;
+        const sample = optText.slice(0, Math.min(12,optText.length)).replace(/\s+/g,' ').trim().toLowerCase();
+        if(!sample) return false;
+        for(const rr of redRuns){
+          if(!rr) continue;
+          const rrl = rr.toLowerCase();
+          if(rrl.includes(sample) || sample.includes(rrl) || rrl.startsWith(sample.split(' ')[0]) ) return true;
+        }
+        return false;
+      };
+      if(checkOptionByRun(options.A)) foundAnswer='A';
+      else if(checkOptionByRun(options.B)) foundAnswer='B';
+      else if(checkOptionByRun(options.C)) foundAnswer='C';
+      else if(checkOptionByRun(options.D)) foundAnswer='D';
+      else {
+        for(const rr of redRuns){
+          if(/^\s*[ABCD]\s*[\.\)]?\s*$/i.test(rr)) { foundAnswer = rr.trim()[0].toUpperCase(); break; }
+        }
+      }
+
+      blocks.push({
+        question: qText || '(Không xác định câu hỏi)',
+        options,
+        answer: foundAnswer
+      });
+    }
+    return blocks;
+  }
+
+  // Render the quiz
+  function renderQuiz(quizData){
+    const area = document.getElementById('quiz-area');
+    area.innerHTML = '';
+    if(!quizData || quizData.length===0){
+      area.innerHTML = '<div class="small-muted">Không tìm thấy câu hỏi trong file. Hãy kiểm tra định dạng hoặc thử file khác.</div>';
+      return;
+    }
+    let currentIndex = 0;
+    const card = document.createElement('div'); card.className='question-card';
+    const qtitle = document.createElement('div'); qtitle.className='qtitle';
+    const optWrap = document.createElement('div'); optWrap.className='options';
+    card.appendChild(qtitle); card.appendChild(optWrap);
+    area.appendChild(card);
+
+    const showQuestion = (i) => {
+      const q = quizData[i];
+      qtitle.textContent = (i+1) + '. ' + q.question;
+      optWrap.innerHTML = '';
+      ['A','B','C','D'].forEach(letter=>{
+        const btn = document.createElement('button');
+        btn.className = 'option-btn';
+        btn.dataset.letter = letter;
+        btn.textContent = letter + '. ' + (q.options[letter] || '(không có)');
+        btn.onclick = function(){
+          handleChoice(btn, q, i);
+        };
+        optWrap.appendChild(btn);
+      });
+    };
+
+    function handleChoice(btn, q, idx){
+      const chosen = btn.dataset.letter;
+      if(q.answer){
+        if(chosen === q.answer){
+          btn.classList.add('correct');
+          greenFlash();
+          showMsg('đúm òi, giỏi tóa', 'success');
+          setTimeout(()=>{
+            currentIndex++;
+            if(currentIndex < quizData.length){ showQuestion(currentIndex); }
+            else {
+              showMsg('bé làm giỏi quasaaaaaaaaaaaa','success', 3000);
+              launchHearts(36);
+            }
+          }, 700);
+        } else {
+          btn.classList.add('wrong');
+          showMsg('Bống nghĩ kĩ lại xem', 'error', 1600);
+        }
+      } else {
+        btn.classList.add('loading');
+        setTimeout(()=> btn.classList.remove('loading'), 600);
+        showMsg('Không xác định đáp án tự động — bạn có thể thử chọn.', 'error', 1800);
+      }
+    }
+
+    showQuestion(currentIndex);
+  }
+
+  // File input handling
+  document.getElementById('fileInput').addEventListener('change', async function(e){
+    const f = e.target.files[0];
+    if(!f) return;
+    const status = document.getElementById('status');
+    status.textContent = 'Đang đọc file...';
+    try{
+      const ab = await f.arrayBuffer();
+      const zip = new PizZip(ab);
+      let xmlStr = '';
+      try{
+        xmlStr = zip.file("word/document.xml").asText();
+      } catch(err){
+        throw new Error('Không tìm thấy word/document.xml trong .docx. Vui lòng kiểm tra file.');
+      }
+      const paragraphs = parseDocumentXmlToParagraphs(xmlStr);
+      const quizBlocks = buildQuizFromParagraphs(paragraphs);
+      const quizData = quizBlocks.map(qb => ({ question: qb.question, options: qb.options, answer: qb.answer || null }));
+      document.getElementById('status').textContent = `Đã load ${quizData.length} câu.`;
+      renderQuiz(quizData);
+    } catch(err){
+      console.error(err);
+      document.getElementById('status').textContent = 'Lỗi khi đọc file: ' + (err.message || err);
+      document.getElementById('quiz-area').innerHTML = '<div class="small-muted">Lỗi khi parse file. Kiểm tra file .docx hoặc thử file khác.</div>';
+    }
+  });
+
+  document.getElementById('reloadBtn').addEventListener('click', ()=>{
+    document.getElementById('fileInput').value = '';
+    document.getElementById('status').textContent = 'Chưa có đề.';
+    document.getElementById('quiz-area').innerHTML = '<div id="placeholder" class="small-muted">Chưa có đề. Chọn file .docx (đáp án tô đỏ) để load đề.</div>';
+  });
+  </script>
+</body>
+</html>
